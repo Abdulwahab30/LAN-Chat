@@ -1,16 +1,12 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
-import 'dart:typed_data';
 import 'dart:ui';
 
 import 'package:flutter/material.dart';
 import 'package:file_picker/file_picker.dart';
+import 'package:lan_chat_shared/transfer.dart';
 
-// Default gateway IP for the phone when USB-tethering (varies by device;
-// check `ipconfig` on Windows for the "UsbNcm"/RNDIS adapter's gateway if
-// this doesn't match, e.g. after a reboot or replug).
-const defaultHost = '10.86.104.246';
 const port = 8787;
 
 // UDP discovery: broadcast `_discoverPing` and the phone answers with
@@ -18,6 +14,9 @@ const port = 8787;
 const discoveryPort = 8788;
 const _discoverPing = 'LAN_CHAT_DISCOVER';
 const _discoverPong = 'LAN_CHAT_HERE';
+
+// Received files and folders land here.
+final _saveDir = '${Platform.environment['USERPROFILE']}\\Downloads\\LanChat'.replaceAll('\\', '/');
 
 const _bg = Color(0xFF0E0E10);
 const _accent = Color(0xFFEDEDED);
@@ -142,28 +141,18 @@ class TextMessage extends ChatMessage {
 }
 
 class FileMessage extends ChatMessage {
-  final String name;
-  final int size;
-  final int id; // matches the offer's id, used to request/serve the actual bytes later
-  Uint8List? bytes; // filled in once downloaded (or immediately, for the sender's own copy)
+  final Offer offer; // a file or a whole folder
+  String? target; // where it is being saved; kept so another try resumes
   String? savedPath;
   bool requested = false;
-  FileMessage(this.name, this.size, {required this.id, this.bytes, this.savedPath, required bool mine})
-      : super(mine);
+  double? progress; // 0..1 while bytes are moving, null otherwise
+  final sentBytes = <int, int>{}; // sender side: bytes sent per file of the offer
+  FileMessage(this.offer, {required bool mine}) : super(mine);
 }
 
-// Wire protocol, all control frames as text JSON:
-//   {"type":"file","id":...,"name":...,"size":...}        — a file is available, no bytes sent yet
-//   {"type":"file_request","id":...}                      — receiver wants the bytes for that id
-//   {"type":"file_data","id":...,"name":...,"size":...}   — followed immediately by one binary
-//                                                             frame with the raw file bytes
-class _FileHeader {
-  final String name;
-  final int size;
-  final int id;
-  _FileHeader(this.name, this.size, this.id);
-}
-
+// Chat socket frames: plain text, or JSON control frames
+// {"type":"offer",...} and {"type":"get",...}. File bytes never go through the
+// socket, see lan_chat_shared/lib/transfer.dart.
 class ChatScreen extends StatefulWidget {
   const ChatScreen({super.key});
 
@@ -177,21 +166,26 @@ class _ChatScreenState extends State<ChatScreen> {
   String _status = 'Disconnected';
   final _messages = <ChatMessage>[];
   final _controller = TextEditingController();
-  final _hostController = TextEditingController(text: defaultHost);
+  final _hostController = TextEditingController(); // last phone address
   final _scroll = ScrollController();
-  _FileHeader? _pendingFile;
   Timer? _reconnectTimer;
   int _reconnectAttempt = 0;
-  bool _manualDisconnect = false;
-  final _offeredFiles = <int, PlatformFile>{}; // files we offered, keyed by id, for serving on request
-  final _downloads = <int, FileMessage>{}; // files we requested, keyed by id, awaiting bytes
-  int _nextFileId = 0;
+  bool _wanted = true; // false after a manual disconnect
+  bool _connecting = false;
+  final _client = transferClient();
+  final _offers = <int, Offer>{}; // what this PC has offered
+  final _sentMessages = <int, FileMessage>{}; // our own file bubbles, keyed by offer id
 
-  // ponytail: fixed backoff ladder rather than exponential-with-jitter math —
-  // plenty for a 2-device LAN link, add jitter if this ever has many peers.
-  static const _reconnectDelays = [1, 2, 4, 8, 16, 30];
+  // ponytail: fixed backoff ladder; short because it's a two-device link.
+  static const _reconnectDelays = [1, 2, 4, 8];
 
-  bool get _busy => _status == 'Connecting…' || _status == 'Reconnecting…' || _status == 'Searching…';
+  bool get _busy => _status == 'Connecting…' || _status == 'Searching…';
+
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addPostFrameCallback((_) => _connect());
+  }
 
   void _scrollToEnd() {
     WidgetsBinding.instance.addPostFrameCallback((_) {
@@ -204,128 +198,130 @@ class _ChatScreenState extends State<ChatScreen> {
     });
   }
 
-  Future<void> _autoDiscover() async {
-    setState(() => _status = 'Searching…');
+  /// Asks the network where the phone is. Returns null if nothing answers.
+  Future<String?> _findPhone() async {
     RawDatagramSocket? socket;
     try {
       socket = await RawDatagramSocket.bind(InternetAddress.anyIPv4, 0);
       socket.broadcastEnabled = true;
-      final found = Completer<InternetAddress>();
+      final found = Completer<String>();
       socket.listen((event) {
         if (event != RawSocketEvent.read) return;
         final datagram = socket!.receive();
         if (datagram != null && utf8.decode(datagram.data) == _discoverPong && !found.isCompleted) {
-          found.complete(datagram.address);
+          found.complete(datagram.address.address);
         }
-      });
-      socket.send(utf8.encode(_discoverPing), InternetAddress('255.255.255.255'), discoveryPort);
-      final address = await found.future.timeout(const Duration(seconds: 3));
-      _hostController.text = address.address;
-      await _connect();
-    } on TimeoutException {
-      _showError('No phone found on this network');
-      setState(() => _status = 'Disconnected');
-    } catch (e) {
-      _showError('Search failed: $e');
-      setState(() => _status = 'Disconnected');
+      }, onError: (_) {});
+      // Windows sends 255.255.255.255 out of only one adapter (often a VPN or
+      // Hyper-V one), so also hit each adapter's own subnet broadcast.
+      // ponytail: assumes /24 (dart:io exposes no netmask) — true for phone
+      // tethering/hotspots; read real masks via FFI if a /16 LAN ever matters.
+      final targets = {'255.255.255.255'};
+      for (final nic in await NetworkInterface.list(type: InternetAddressType.IPv4)) {
+        for (final addr in nic.addresses) {
+          final octets = addr.address.split('.');
+          targets.add('${octets[0]}.${octets[1]}.${octets[2]}.255');
+        }
+      }
+      // With USB tethering or a hotspot the phone is the gateway: ask it directly.
+      final routes = await Process.run('route', ['print', '-4', '0.0.0.0']);
+      final gateway = RegExp(r'^\s*0\.0\.0\.0\s+0\.0\.0\.0\s+(\d+\.\d+\.\d+\.\d+)', multiLine: true);
+      targets.addAll(gateway.allMatches(routes.stdout as String).map((m) => m[1]!));
+      for (final target in targets) {
+        socket.send(utf8.encode(_discoverPing), InternetAddress(target), discoveryPort);
+      }
+      return await found.future.timeout(const Duration(seconds: 2));
+    } catch (_) {
+      return null;
     } finally {
       socket?.close();
     }
   }
 
-  Future<void> _connect() async {
+  /// Connects to [host], or to wherever the phone is now. Keeps retrying.
+  Future<void> _connect({String? host}) async {
     _reconnectTimer?.cancel();
-    setState(() => _status = 'Connecting…');
+    if (_connecting || _connected || !mounted) return;
+    _connecting = true;
+    _wanted = true;
+    setState(() => _status = 'Searching…');
     try {
-      final socket = await WebSocket.connect('ws://${_hostController.text}:$port');
+      final target = host ?? await _findPhone() ?? _hostController.text;
+      if (target.isEmpty) throw const SocketException('No phone found');
+      if (!mounted || !_wanted) return;
+      setState(() => _status = 'Connecting…');
+      final socket = await WebSocket.connect('ws://$target:$port', customClient: _client);
+      if (!mounted || !_wanted) {
+        socket.close();
+        return;
+      }
+      socket.pingInterval = const Duration(seconds: 10); // notice a dead link
+      _hostController.text = target;
       _reconnectAttempt = 0;
       setState(() {
         _socket = socket;
         _connected = true;
-        _status = _hostController.text;
+        _status = target;
       });
       socket.listen(
         _handleIncoming,
-        onDone: _handleDisconnect,
-        onError: (_) => _handleDisconnect(),
-        cancelOnError: true,
+        onDone: () => _handleDisconnect(socket),
+        onError: (_) => _handleDisconnect(socket),
       );
-    } catch (e) {
-      setState(() {
-        _connected = false;
-        _status = 'Connection failed';
-      });
+    } catch (_) {
+      _scheduleReconnect();
+    } finally {
+      _connecting = false;
     }
   }
 
-  // A download in flight when the link drops will never get its bytes —
-  // clear the spinner so the user can retry instead of it hanging forever.
-  void _clearPendingDownloads() {
-    for (final message in _downloads.values) {
-      message.requested = false;
-    }
-    _downloads.clear();
-  }
-
-  void _disconnect() {
-    _manualDisconnect = true;
-    _reconnectTimer?.cancel();
-    _socket?.close();
-    setState(() {
-      _socket = null;
-      _connected = false;
-      _pendingFile = null;
-      _status = 'Disconnected';
-      _clearPendingDownloads();
-    });
-  }
-
-  void _handleDisconnect() {
-    if (_manualDisconnect) {
-      _manualDisconnect = false;
-      return;
-    }
-    setState(() {
-      _socket = null;
-      _connected = false;
-      _pendingFile = null;
-      _status = 'Reconnecting…';
-      _clearPendingDownloads();
-    });
+  void _scheduleReconnect() {
+    if (!mounted || !_wanted) return;
+    setState(() => _status = 'Looking for phone…');
     final delay = _reconnectDelays[_reconnectAttempt.clamp(0, _reconnectDelays.length - 1)];
     _reconnectAttempt++;
     _reconnectTimer = Timer(Duration(seconds: delay), _connect);
+  }
+
+  void _disconnect() {
+    _wanted = false;
+    _reconnectTimer?.cancel();
+    final socket = _socket;
+    setState(() {
+      _socket = null;
+      _connected = false;
+      _status = 'Disconnected';
+    });
+    socket?.close();
+  }
+
+  void _handleDisconnect(WebSocket socket) {
+    if (!identical(socket, _socket) || !mounted) return;
+    setState(() {
+      _socket = null;
+      _connected = false;
+    });
+    _scheduleReconnect();
   }
 
   void _showError(String message) {
     ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(message)));
   }
 
-  void _handleIncoming(dynamic data) async {
+  void _handleIncoming(dynamic data) {
     if (data is String) {
       if (data.startsWith('{')) {
         try {
           final decoded = jsonDecode(data);
           if (decoded is Map) {
             switch (decoded['type']) {
-              case 'file':
-                setState(() => _messages.add(FileMessage(
-                      decoded['name'] as String,
-                      decoded['size'] as int,
-                      id: decoded['id'] as int,
-                      mine: false,
-                    )));
+              case 'offer':
+                final offer = Offer.fromJson(decoded);
+                setState(() => _messages.add(FileMessage(offer, mine: false)));
                 _scrollToEnd();
                 return;
-              case 'file_request':
-                _serveFileRequest(decoded['id'] as int);
-                return;
-              case 'file_data':
-                _pendingFile = _FileHeader(
-                  decoded['name'] as String,
-                  decoded['size'] as int,
-                  decoded['id'] as int,
-                );
+              case 'get':
+                _serveGet(decoded['id'] as int, decoded['index'] as int, decoded['offset'] as int);
                 return;
             }
           }
@@ -335,58 +331,88 @@ class _ChatScreenState extends State<ChatScreen> {
       }
       setState(() => _messages.add(TextMessage(data, false)));
       _scrollToEnd();
-      return;
     }
-    final header = _pendingFile;
-    _pendingFile = null;
-    if (header == null) return;
-    final message = _downloads.remove(header.id);
-    if (message == null) return;
-    final bytes = Uint8List.fromList(data as List<int>);
-    setState(() {
-      message.bytes = bytes;
-      message.requested = false;
-    });
-    _saveFile(message);
   }
 
-  // Runs on the offering side once the other end asks for the bytes.
-  Future<void> _serveFileRequest(int id) async {
-    final file = _offeredFiles[id];
-    if (file == null || _socket == null) return;
+  // The phone asked for one of our files.
+  Future<void> _serveGet(int id, int index, int offset) async {
+    final offer = _offers[id];
+    if (offer == null) return;
     try {
-      final bytes = await file.readAsBytes();
-      _socket!.add(jsonEncode({'type': 'file_data', 'id': id, 'name': file.name, 'size': bytes.length}));
-      _socket!.add(bytes);
-    } catch (e) {
-      _showError('Could not send ${file.name}: $e');
+      await upload(_client, _hostController.text, port, offer, index, offset,
+          onSent: (i, bytes) => _onSent(offer, i, bytes));
+    } catch (_) {
+      // The phone notices the cut and asks for the rest.
+    }
+  }
+
+  void _onSent(Offer offer, int index, int bytes) {
+    final message = _sentMessages[offer.id];
+    if (message == null || !mounted) return;
+    message.sentBytes[index] = bytes;
+    final done = message.sentBytes.values.fold(0, (a, b) => a + b);
+    final progress = done >= offer.size ? null : done / offer.size;
+    final shown = message.progress;
+    // Repaint once per percent, not once per chunk.
+    if (progress == null || shown == null || (progress - shown).abs() >= 0.01) {
+      setState(() => message.progress = progress);
     }
   }
 
   Future<void> _downloadFile(FileMessage message) async {
-    if (_socket == null || message.requested || message.bytes != null) return;
+    if (_socket == null || message.requested) return;
     setState(() => message.requested = true);
-    _downloads[message.id] = message;
+    final offer = message.offer;
     try {
-      _socket!.add(jsonEncode({'type': 'file_request', 'id': message.id}));
+      final target = message.target ??= await freeTarget(_saveDir, offer.name);
+      await receive(
+        offer,
+        target,
+        (index, offset) => fetchFromServer(_client, _hostController.text, port, offer.id)(index, offset),
+        onProgress: (fraction) {
+          if (mounted) setState(() => message.progress = fraction);
+        },
+      );
+      if (mounted) setState(() => message.savedPath = target);
     } catch (e) {
-      _downloads.remove(message.id);
-      setState(() => message.requested = false);
-      _showError('Download failed: $e');
+      if (mounted) _showError('Could not download ${offer.name}: $e');
+    } finally {
+      if (mounted) {
+        setState(() {
+          message.requested = false;
+          message.progress = null;
+        });
+      }
     }
   }
 
-  Future<void> _saveFile(FileMessage message) async {
+  void _offer(Offer offer) {
+    if (_socket == null) return _showError('${offer.name} not sent: not connected');
+    _offers[offer.id] = offer;
+    _socket!.add(jsonEncode(offer.toJson()));
+    final message = FileMessage(offer, mine: true);
+    _sentMessages[offer.id] = message;
+    setState(() => _messages.add(message));
+    _scrollToEnd();
+  }
+
+  Future<void> _sendFolder() async {
+    final path = await FilePicker.getDirectoryPath();
+    if (path == null) return;
     try {
-      final uri = await FilePicker.saveFile(
-        dialogTitle: 'Save received file',
-        fileName: message.name,
-        bytes: message.bytes!,
-      );
-      if (uri == null) return;
-      setState(() => message.savedPath = uri.scheme == 'file' ? uri.toFilePath() : uri.toString());
+      _offer(await Offer.folder(path));
     } catch (e) {
-      _showError('Could not save ${message.name}: $e');
+      _showError('Folder not sent: $e');
+    }
+  }
+
+  Future<void> _sendFile() async {
+    final file = await FilePicker.pickFile();
+    if (file == null) return;
+    try {
+      _offer(await Offer.file(file.path!, file.name));
+    } catch (e) {
+      _showError('${file.name} not sent: $e');
     }
   }
 
@@ -401,23 +427,6 @@ class _ChatScreenState extends State<ChatScreen> {
     }
     setState(() => _messages.add(TextMessage(text, true)));
     _controller.clear();
-    _scrollToEnd();
-  }
-
-  Future<void> _sendFile() async {
-    if (_socket == null) return;
-    final file = await FilePicker.pickFile();
-    if (file == null) return;
-    final id = _nextFileId++;
-    final size = await file.length();
-    try {
-      _socket!.add(jsonEncode({'type': 'file', 'id': id, 'name': file.name, 'size': size}));
-    } catch (e) {
-      _showError('${file.name} not sent: $e');
-      return;
-    }
-    _offeredFiles[id] = file;
-    setState(() => _messages.add(FileMessage(file.name, size, id: id, mine: true)));
     _scrollToEnd();
   }
 
@@ -441,13 +450,16 @@ class _ChatScreenState extends State<ChatScreen> {
         ],
       ),
     );
-    if (result != null && result.isNotEmpty) _connect();
+    if (result == null || result.isEmpty) return;
+    _disconnect();
+    _connect(host: result);
   }
 
   @override
   void dispose() {
     _reconnectTimer?.cancel();
     _socket?.close();
+    _client.close(force: true);
     _controller.dispose();
     _hostController.dispose();
     _scroll.dispose();
@@ -485,15 +497,6 @@ class _ChatScreenState extends State<ChatScreen> {
           ],
         ),
         actions: [
-          AnimatedOpacity(
-            duration: const Duration(milliseconds: 200),
-            opacity: _busy || _connected ? 0.4 : 1,
-            child: IconButton(
-              tooltip: 'Find phone on Wi-Fi/LAN',
-              icon: const Icon(Icons.search, color: Colors.white),
-              onPressed: _busy || _connected ? null : _autoDiscover,
-            ),
-          ),
           IconButton(
             tooltip: _connected ? 'Disconnect' : 'Connect',
             icon: AnimatedSwitcher(
@@ -503,7 +506,7 @@ class _ChatScreenState extends State<ChatScreen> {
                 key: ValueKey(_connected),
               ),
             ),
-            onPressed: _busy ? null : (_connected ? _disconnect : _connect),
+            onPressed: _busy ? null : (_connected ? _disconnect : () => _connect()),
           ),
           IconButton(
             tooltip: 'Phone IP address',
@@ -520,7 +523,7 @@ class _ChatScreenState extends State<ChatScreen> {
                 child: _messages.isEmpty
                     ? Center(
                         child: Text(
-                          _connected ? 'No messages yet' : 'Tap the connect icon to connect',
+                          _connected ? 'No messages yet' : 'Open LAN Chat on your phone; it connects by itself',
                           style: TextStyle(color: _muted),
                         ),
                       )
@@ -529,7 +532,7 @@ class _ChatScreenState extends State<ChatScreen> {
                         padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
                         itemCount: _messages.length,
                         itemBuilder: (context, i) => _FadeSlideIn(
-                          child: _MessageBubble(_messages[i], onSave: _saveFile, onDownload: _downloadFile),
+                          child: _MessageBubble(_messages[i], onDownload: _downloadFile),
                         ),
                       ),
               ),
@@ -537,6 +540,11 @@ class _ChatScreenState extends State<ChatScreen> {
                 padding: const EdgeInsets.fromLTRB(12, 8, 12, 12),
                 child: Row(
                   children: [
+                    IconButton(
+                      tooltip: 'Send folder',
+                      icon: const Icon(Icons.drive_folder_upload, color: Colors.white70),
+                      onPressed: _socket == null ? null : _sendFolder,
+                    ),
                     AnimatedOpacity(
                       duration: const Duration(milliseconds: 200),
                       opacity: _socket == null ? 0.4 : 1,
@@ -613,9 +621,8 @@ class _FadeSlideInState extends State<_FadeSlideIn> with SingleTickerProviderSta
 }
 
 class _MessageBubble extends StatelessWidget {
-  const _MessageBubble(this.message, {required this.onSave, required this.onDownload});
+  const _MessageBubble(this.message, {required this.onDownload});
   final ChatMessage message;
-  final void Function(FileMessage) onSave;
   final void Function(FileMessage) onDownload;
 
   @override
@@ -643,50 +650,46 @@ class _MessageBubble extends StatelessWidget {
                     mainAxisSize: MainAxisSize.min,
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
-                      const Icon(Icons.insert_drive_file, color: Colors.white70, size: 18),
+                      Icon(f.offer.isDir ? Icons.folder : Icons.insert_drive_file, color: Colors.white70, size: 18),
                       const SizedBox(width: 6),
                       Flexible(
                         child: Column(
                           crossAxisAlignment: CrossAxisAlignment.start,
                           mainAxisSize: MainAxisSize.min,
                           children: [
-                            Text(f.name, style: const TextStyle(color: Colors.white, fontSize: 15.5)),
+                            Text(f.offer.name, style: const TextStyle(color: Colors.white, fontSize: 15.5)),
                             const SizedBox(height: 2),
                             Text(
                               f.savedPath != null
-                                  ? '${_formatSize(f.size)} · saved to ${f.savedPath}'
-                                  : _formatSize(f.size),
+                                  ? '${_describe(f.offer)} · saved to ${f.savedPath}'
+                                  : f.progress != null
+                                      ? '${(f.progress! * 100).toStringAsFixed(0)}% of ${_describe(f.offer)}'
+                                      : _describe(f.offer),
                               style: const TextStyle(color: _muted, fontSize: 12),
                             ),
+                            if (f.progress != null) ...[
+                              const SizedBox(height: 4),
+                              ClipRRect(
+                                borderRadius: BorderRadius.circular(2),
+                                child: LinearProgressIndicator(
+                                  value: f.progress,
+                                  minHeight: 3,
+                                  backgroundColor: Colors.white12,
+                                  valueColor: const AlwaysStoppedAnimation(Colors.white70),
+                                ),
+                              ),
+                            ],
                           ],
                         ),
                       ),
-                      if (!f.mine && f.savedPath == null) ...[
+                      if (!f.mine && f.savedPath == null && !f.requested) ...[
                         const SizedBox(width: 4),
-                        AnimatedSwitcher(
-                          duration: const Duration(milliseconds: 200),
-                          child: f.requested
-                              ? const Padding(
-                                  key: ValueKey('spinner'),
-                                  padding: EdgeInsets.all(6),
-                                  child: SizedBox(
-                                    width: 20,
-                                    height: 20,
-                                    child: CircularProgressIndicator(strokeWidth: 2, color: Colors.white70),
-                                  ),
-                                )
-                              : IconButton(
-                                  key: ValueKey(f.bytes == null ? 'download' : 'save'),
-                                  tooltip: f.bytes == null ? 'Download' : 'Save',
-                                  icon: Icon(
-                                    f.bytes == null ? Icons.download : Icons.save_alt,
-                                    color: Colors.white70,
-                                    size: 20,
-                                  ),
-                                  onPressed: () => f.bytes == null ? onDownload(f) : onSave(f),
-                                  padding: EdgeInsets.zero,
-                                  constraints: const BoxConstraints(minWidth: 32, minHeight: 32),
-                                ),
+                        IconButton(
+                          tooltip: 'Download',
+                          icon: const Icon(Icons.download, color: Colors.white70, size: 20),
+                          onPressed: () => onDownload(f),
+                          padding: EdgeInsets.zero,
+                          constraints: const BoxConstraints(minWidth: 32, minHeight: 32),
                         ),
                       ],
                     ],
@@ -707,8 +710,12 @@ class _MessageBubble extends StatelessWidget {
 String _formatSize(int bytes) {
   if (bytes < 1024) return '$bytes B';
   if (bytes < 1024 * 1024) return '${(bytes / 1024).toStringAsFixed(1)} KB';
-  return '${(bytes / (1024 * 1024)).toStringAsFixed(1)} MB';
+  if (bytes < 1024 * 1024 * 1024) return '${(bytes / (1024 * 1024)).toStringAsFixed(1)} MB';
+  return '${(bytes / (1024 * 1024 * 1024)).toStringAsFixed(2)} GB';
 }
+
+String _describe(Offer offer) =>
+    offer.isDir ? '${offer.paths.length} files, ${_formatSize(offer.size)}' : _formatSize(offer.size);
 
 String _formatTime(DateTime t) {
   final h = t.hour.toString().padLeft(2, '0');

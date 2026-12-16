@@ -1,11 +1,12 @@
 import 'dart:convert';
 import 'dart:io';
-import 'dart:typed_data';
 import 'dart:ui';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter_foreground_task/flutter_foreground_task.dart';
+import 'package:lan_chat_shared/transfer.dart';
 
 const port = 8787;
 
@@ -14,6 +15,10 @@ const port = 8787;
 const discoveryPort = 8788;
 const _discoverPing = 'LAN_CHAT_DISCOVER';
 const _discoverPong = 'LAN_CHAT_HERE';
+
+// Received files and folders land here.
+const _saveDir = '/storage/emulated/0/Download/LanChat';
+const _storage = MethodChannel('lan_chat/storage');
 
 const _bg = Color(0xFF0E0E10);
 const _accent = Color(0xFFEDEDED);
@@ -169,28 +174,18 @@ class TextMessage extends ChatMessage {
 }
 
 class FileMessage extends ChatMessage {
-  final String name;
-  final int size;
-  final int id; // matches the offer's id, used to request/serve the actual bytes later
-  Uint8List? bytes; // filled in once downloaded (or immediately, for the sender's own copy)
+  final Offer offer; // a file or a whole folder
+  String? target; // where it is being saved; kept so another try resumes
   String? savedPath;
   bool requested = false;
-  FileMessage(this.name, this.size, {required this.id, this.bytes, this.savedPath, required bool mine})
-      : super(mine);
+  double? progress; // 0..1 while bytes are moving, null otherwise
+  final sentBytes = <int, int>{}; // sender side: bytes sent per file of the offer
+  FileMessage(this.offer, {required bool mine}) : super(mine);
 }
 
-// Wire protocol, all control frames as text JSON:
-//   {"type":"file","id":...,"name":...,"size":...}        — a file is available, no bytes sent yet
-//   {"type":"file_request","id":...}                      — receiver wants the bytes for that id
-//   {"type":"file_data","id":...,"name":...,"size":...}   — followed immediately by one binary
-//                                                             frame with the raw file bytes
-class _FileHeader {
-  final String name;
-  final int size;
-  final int id;
-  _FileHeader(this.name, this.size, this.id);
-}
-
+// Chat socket frames: plain text, or JSON control frames
+// {"type":"offer",...} and {"type":"get",...}. File bytes never go through the
+// socket, see lan_chat_shared/lib/transfer.dart.
 class _ChatScreenState extends State<ChatScreen> {
   HttpServer? _server;
   WebSocket? _socket;
@@ -199,10 +194,8 @@ class _ChatScreenState extends State<ChatScreen> {
   final _messages = <ChatMessage>[];
   final _controller = TextEditingController();
   final _scroll = ScrollController();
-  _FileHeader? _pendingFile;
-  final _offeredFiles = <int, PlatformFile>{}; // files we offered, keyed by id, for serving on request
-  final _downloads = <int, FileMessage>{}; // files we requested, keyed by id, awaiting bytes
-  int _nextFileId = 0;
+  late final _transfers = TransferServer(onSent: _onSent);
+  final _sentMessages = <int, FileMessage>{}; // our own file bubbles, keyed by offer id
   RawDatagramSocket? _discoverySocket;
 
   @override
@@ -292,35 +285,32 @@ class _ChatScreenState extends State<ChatScreen> {
       _updateForegroundNotification('Waiting for PC…');
 
       server.listen((request) async {
-        if (WebSocketTransformer.isUpgradeRequest(request)) {
-          final socket = await WebSocketTransformer.upgrade(request);
-          setState(() {
-            _socket = socket;
-            _connected = true;
-            _status = 'Connected';
-          });
-          _updateForegroundNotification('Connected');
-          socket.listen(
-            _handleIncoming,
-            onDone: () => setState(() {
-              _socket = null;
-              _connected = false;
-              _pendingFile = null;
-              _status = 'Waiting for PC…';
-              _updateForegroundNotification('Waiting for PC…');
-              // A download in flight when the link drops will never get its bytes —
-              // clear the spinner so the user can retry instead of it hanging forever.
-              for (final message in _downloads.values) {
-                message.requested = false;
-              }
-              _downloads.clear();
-            }),
-          );
-        } else {
-          request.response
-            ..statusCode = HttpStatus.forbidden
-            ..close();
+        if (!WebSocketTransformer.isUpgradeRequest(request)) {
+          _transfers.handle(request); // file bytes, one request per file
+          return;
         }
+        final socket = await WebSocketTransformer.upgrade(request);
+        socket.pingInterval = const Duration(seconds: 10); // notice a dead link
+        final old = _socket;
+        setState(() {
+          _socket = socket;
+          _connected = true;
+          _status = 'Connected';
+        });
+        old?.close();
+        _updateForegroundNotification('Connected');
+        void gone() {
+          // A replaced socket closing late must not mark the new one as gone.
+          if (!identical(socket, _socket) || !mounted) return;
+          setState(() {
+            _socket = null;
+            _connected = false;
+            _status = 'Waiting for PC…';
+          });
+          _updateForegroundNotification('Waiting for PC…');
+        }
+
+        socket.listen(_handleIncoming, onDone: gone, onError: (_) => gone());
       });
     } catch (e) {
       setState(() => _status = 'Server error');
@@ -331,31 +321,17 @@ class _ChatScreenState extends State<ChatScreen> {
     ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(message)));
   }
 
-  void _handleIncoming(dynamic data) async {
+  void _handleIncoming(dynamic data) {
     if (data is String) {
       if (data.startsWith('{')) {
         try {
           final decoded = jsonDecode(data);
           if (decoded is Map) {
             switch (decoded['type']) {
-              case 'file':
-                setState(() => _messages.add(FileMessage(
-                      decoded['name'] as String,
-                      decoded['size'] as int,
-                      id: decoded['id'] as int,
-                      mine: false,
-                    )));
+              case 'offer':
+                final offer = Offer.fromJson(decoded);
+                setState(() => _messages.add(FileMessage(offer, mine: false)));
                 _scrollToEnd();
-                return;
-              case 'file_request':
-                _serveFileRequest(decoded['id'] as int);
-                return;
-              case 'file_data':
-                _pendingFile = _FileHeader(
-                  decoded['name'] as String,
-                  decoded['size'] as int,
-                  decoded['id'] as int,
-                );
                 return;
             }
           }
@@ -365,54 +341,87 @@ class _ChatScreenState extends State<ChatScreen> {
       }
       setState(() => _messages.add(TextMessage(data, false)));
       _scrollToEnd();
-      return;
     }
-    final header = _pendingFile;
-    _pendingFile = null;
-    if (header == null) return;
-    final message = _downloads.remove(header.id);
-    if (message == null) return;
-    final bytes = Uint8List.fromList(data as List<int>);
-    setState(() {
-      message.bytes = bytes;
-      message.requested = false;
-    });
-    _saveFile(message);
   }
 
-  // Runs on the offering side once the other end asks for the bytes.
-  Future<void> _serveFileRequest(int id) async {
-    final file = _offeredFiles[id];
-    if (file == null || _socket == null) return;
-    try {
-      final bytes = await file.readAsBytes();
-      _socket!.add(jsonEncode({'type': 'file_data', 'id': id, 'name': file.name, 'size': bytes.length}));
-      _socket!.add(bytes);
-    } catch (e) {
-      _showError('Could not send ${file.name}: $e');
+  // Android only lets an app read other apps' files (needed to send a folder)
+  // once "All files access" is allowed.
+  Future<bool> _ensureStorage() async => await _storage.invokeMethod<bool>('ensureAccess') ?? false;
+
+  void _onSent(Offer offer, int index, int bytes) {
+    final message = _sentMessages[offer.id];
+    if (message == null || !mounted) return;
+    message.sentBytes[index] = bytes;
+    final done = message.sentBytes.values.fold(0, (a, b) => a + b);
+    final progress = done >= offer.size ? null : done / offer.size;
+    final shown = message.progress;
+    // Repaint once per percent, not once per chunk.
+    if (progress == null || shown == null || (progress - shown).abs() >= 0.01) {
+      setState(() => message.progress = progress);
     }
   }
 
   Future<void> _downloadFile(FileMessage message) async {
-    if (_socket == null || message.requested || message.bytes != null) return;
+    if (_socket == null || message.requested) return;
     setState(() => message.requested = true);
-    _downloads[message.id] = message;
+    final offer = message.offer;
     try {
-      _socket!.add(jsonEncode({'type': 'file_request', 'id': message.id}));
+      try {
+        await Directory(_saveDir).create(recursive: true);
+      } on FileSystemException {
+        await _ensureStorage(); // Android 10 and older ask before writing
+      }
+      final target = message.target ??= await freeTarget(_saveDir, offer.name);
+      await receive(
+        offer,
+        target,
+        _transfers.fetchFromPeer(offer.id, (frame) => _socket!.add(frame)),
+        onProgress: (fraction) {
+          if (mounted) setState(() => message.progress = fraction);
+        },
+      );
+      if (mounted) setState(() => message.savedPath = target);
     } catch (e) {
-      _downloads.remove(message.id);
-      setState(() => message.requested = false);
-      _showError('Download failed: $e');
+      if (mounted) _showError('Could not download ${offer.name}: $e');
+    } finally {
+      if (mounted) {
+        setState(() {
+          message.requested = false;
+          message.progress = null;
+        });
+      }
     }
   }
 
-  Future<void> _saveFile(FileMessage message) async {
+  void _offer(Offer offer) {
+    if (_socket == null) return _showError('${offer.name} not sent: not connected');
+    _transfers.offers[offer.id] = offer;
+    _socket!.add(jsonEncode(offer.toJson()));
+    final message = FileMessage(offer, mine: true);
+    _sentMessages[offer.id] = message;
+    setState(() => _messages.add(message));
+    _scrollToEnd();
+  }
+
+  Future<void> _sendFolder() async {
     try {
-      final uri = await FilePicker.saveFile(fileName: message.name, bytes: message.bytes!);
-      if (uri == null) return;
-      setState(() => message.savedPath = uri.scheme == 'file' ? uri.toFilePath() : uri.toString());
+      if (!await _ensureStorage()) return _showError('Allow file access, then tap the folder button again');
+      final path = await FilePicker.getDirectoryPath();
+      if (path == null) return;
+      if (path == '/') return _showError('Pick a folder from internal storage');
+      _offer(await Offer.folder(path));
     } catch (e) {
-      _showError('Could not save ${message.name}: $e');
+      _showError('Folder not sent: $e');
+    }
+  }
+
+  Future<void> _sendFile() async {
+    final file = await FilePicker.pickFile();
+    if (file == null) return;
+    try {
+      _offer(await Offer.file(file.path!, file.name));
+    } catch (e) {
+      _showError('${file.name} not sent: $e');
     }
   }
 
@@ -427,23 +436,6 @@ class _ChatScreenState extends State<ChatScreen> {
     }
     setState(() => _messages.add(TextMessage(text, true)));
     _controller.clear();
-    _scrollToEnd();
-  }
-
-  Future<void> _sendFile() async {
-    if (_socket == null) return;
-    final file = await FilePicker.pickFile();
-    if (file == null) return;
-    final id = _nextFileId++;
-    final size = await file.length();
-    try {
-      _socket!.add(jsonEncode({'type': 'file', 'id': id, 'name': file.name, 'size': size}));
-    } catch (e) {
-      _showError('${file.name} not sent: $e');
-      return;
-    }
-    _offeredFiles[id] = file;
-    setState(() => _messages.add(FileMessage(file.name, size, id: id, mine: true)));
     _scrollToEnd();
   }
 
@@ -504,7 +496,7 @@ class _ChatScreenState extends State<ChatScreen> {
                           padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
                           itemCount: _messages.length,
                           itemBuilder: (context, i) => _FadeSlideIn(
-                            child: _MessageBubble(_messages[i], onSave: _saveFile, onDownload: _downloadFile),
+                            child: _MessageBubble(_messages[i], onDownload: _downloadFile),
                           ),
                         ),
                 ),
@@ -512,6 +504,11 @@ class _ChatScreenState extends State<ChatScreen> {
                   padding: const EdgeInsets.fromLTRB(12, 8, 12, 12),
                   child: Row(
                     children: [
+                      IconButton(
+                        tooltip: 'Send folder',
+                        icon: const Icon(Icons.drive_folder_upload, color: Colors.white70),
+                        onPressed: _socket == null ? null : _sendFolder,
+                      ),
                       AnimatedOpacity(
                         duration: const Duration(milliseconds: 200),
                         opacity: _socket == null ? 0.4 : 1,
@@ -596,9 +593,8 @@ class _FadeSlideInState extends State<_FadeSlideIn> with SingleTickerProviderSta
 }
 
 class _MessageBubble extends StatelessWidget {
-  const _MessageBubble(this.message, {required this.onSave, required this.onDownload});
+  const _MessageBubble(this.message, {required this.onDownload});
   final ChatMessage message;
-  final void Function(FileMessage) onSave;
   final void Function(FileMessage) onDownload;
 
   @override
@@ -626,50 +622,46 @@ class _MessageBubble extends StatelessWidget {
                     mainAxisSize: MainAxisSize.min,
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
-                      const Icon(Icons.insert_drive_file, color: Colors.white70, size: 18),
+                      Icon(f.offer.isDir ? Icons.folder : Icons.insert_drive_file, color: Colors.white70, size: 18),
                       const SizedBox(width: 6),
                       Flexible(
                         child: Column(
                           crossAxisAlignment: CrossAxisAlignment.start,
                           mainAxisSize: MainAxisSize.min,
                           children: [
-                            Text(f.name, style: const TextStyle(color: Colors.white, fontSize: 15.5)),
+                            Text(f.offer.name, style: const TextStyle(color: Colors.white, fontSize: 15.5)),
                             const SizedBox(height: 2),
                             Text(
                               f.savedPath != null
-                                  ? '${_formatSize(f.size)} · saved to ${f.savedPath}'
-                                  : _formatSize(f.size),
+                                  ? '${_describe(f.offer)} · saved to ${f.savedPath}'
+                                  : f.progress != null
+                                      ? '${(f.progress! * 100).toStringAsFixed(0)}% of ${_describe(f.offer)}'
+                                      : _describe(f.offer),
                               style: const TextStyle(color: _muted, fontSize: 12),
                             ),
+                            if (f.progress != null) ...[
+                              const SizedBox(height: 4),
+                              ClipRRect(
+                                borderRadius: BorderRadius.circular(2),
+                                child: LinearProgressIndicator(
+                                  value: f.progress,
+                                  minHeight: 3,
+                                  backgroundColor: Colors.white12,
+                                  valueColor: const AlwaysStoppedAnimation(Colors.white70),
+                                ),
+                              ),
+                            ],
                           ],
                         ),
                       ),
-                      if (!f.mine && f.savedPath == null) ...[
+                      if (!f.mine && f.savedPath == null && !f.requested) ...[
                         const SizedBox(width: 4),
-                        AnimatedSwitcher(
-                          duration: const Duration(milliseconds: 200),
-                          child: f.requested
-                              ? const Padding(
-                                  key: ValueKey('spinner'),
-                                  padding: EdgeInsets.all(6),
-                                  child: SizedBox(
-                                    width: 20,
-                                    height: 20,
-                                    child: CircularProgressIndicator(strokeWidth: 2, color: Colors.white70),
-                                  ),
-                                )
-                              : IconButton(
-                                  key: ValueKey(f.bytes == null ? 'download' : 'save'),
-                                  tooltip: f.bytes == null ? 'Download' : 'Save',
-                                  icon: Icon(
-                                    f.bytes == null ? Icons.download : Icons.save_alt,
-                                    color: Colors.white70,
-                                    size: 20,
-                                  ),
-                                  onPressed: () => f.bytes == null ? onDownload(f) : onSave(f),
-                                  padding: EdgeInsets.zero,
-                                  constraints: const BoxConstraints(minWidth: 32, minHeight: 32),
-                                ),
+                        IconButton(
+                          tooltip: 'Download',
+                          icon: const Icon(Icons.download, color: Colors.white70, size: 20),
+                          onPressed: () => onDownload(f),
+                          padding: EdgeInsets.zero,
+                          constraints: const BoxConstraints(minWidth: 32, minHeight: 32),
                         ),
                       ],
                     ],
@@ -690,8 +682,12 @@ class _MessageBubble extends StatelessWidget {
 String _formatSize(int bytes) {
   if (bytes < 1024) return '$bytes B';
   if (bytes < 1024 * 1024) return '${(bytes / 1024).toStringAsFixed(1)} KB';
-  return '${(bytes / (1024 * 1024)).toStringAsFixed(1)} MB';
+  if (bytes < 1024 * 1024 * 1024) return '${(bytes / (1024 * 1024)).toStringAsFixed(1)} MB';
+  return '${(bytes / (1024 * 1024 * 1024)).toStringAsFixed(2)} GB';
 }
+
+String _describe(Offer offer) =>
+    offer.isDir ? '${offer.paths.length} files, ${_formatSize(offer.size)}' : _formatSize(offer.size);
 
 String _formatTime(DateTime t) {
   final h = t.hour.toString().padLeft(2, '0');

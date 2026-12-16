@@ -1,0 +1,7 @@
+name: lan_chat_shared
+description: File and folder transfer over HTTP, shared by the PC and phone apps.
+publish_to: 'none'
+version: 1.0.0
+
+environment:
+  sdk: ^3.13.1

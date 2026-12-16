@@ -25,26 +25,21 @@ flowchart LR
 ```
 
 The phone is always the server (`HttpServer.bind(anyIPv4, 8787)`); the PC is
-always the client. It finds the phone's IP either automatically — a UDP
-broadcast on port `8788` that the phone answers ("Find phone" button — see
-below) — or manually, by typing the IP shown under Settings → About phone →
-Status on most Android builds, or read from `ipconfig` on the PC side for
-the USB-tethering adapter's gateway.
+always the client. The PC finds the phone by itself: it pings UDP port `8788`
+on every adapter's subnet and on the default gateway (which is the phone when
+tethering), and the phone answers. You can still type an IP under Settings (⚙).
 
 ## Features
 
-- **Auto-discovery on Wi-Fi/LAN** — the PC's "Find phone" button broadcasts a
-  UDP ping on the local subnet; the phone answers with its address, so no
-  one has to look up or type an IP when both devices share a Wi-Fi network.
-  USB tethering still works too, either via auto-discovery or by typing the
-  IP manually in Settings (⚙).
+- **Auto-connect** — the PC searches for the phone on startup and after every
+  drop, so a changed IP is picked up without typing anything.
 - **Text chat** over a single persistent WebSocket connection.
-- **Pull-based file transfer** — sending a file only announces it (name +
-  size); the receiver's tap triggers the actual byte transfer, so nothing
-  moves over the wire until someone asks for it.
-- **Auto-reconnect** (PC side) — a dropped connection retries with a capped
-  backoff ladder (1s → 2s → 4s → 8s → 16s → 30s) instead of sitting
-  disconnected. A manual disconnect cancels the retry loop.
+- **File and folder transfer over HTTP** — sending only announces the file or
+  folder; the receiver's tap moves the bytes, streamed disk to disk and resumed
+  where they left off if the link drops. Received items land in
+  `Downloads\LanChat` (PC) or `Download/LanChat` (phone).
+- **Auto-reconnect** — dead links are noticed by WebSocket pings and the PC
+  reconnects (1s → 2s → 4s → 8s) until you disconnect manually.
 - **Background survival** (phone side) — an Android foreground service keeps
   the WebSocket alive when the screen locks or the app is backgrounded.
 - **Message timestamps**, animated message entrance, and connection-state
@@ -55,34 +50,17 @@ the USB-tethering adapter's gateway.
 
 ## Wire protocol
 
-Everything travels over one WebSocket. Text frames are either plain chat
-text or a JSON control frame; binary frames only ever follow a
-`"file_data"` control frame.
+Chat and control frames travel over one WebSocket. File bytes use separate
+HTTP requests on the same port, so a large transfer never blocks the chat. The
+code is in `lan_chat_shared/lib/transfer.dart`.
 
-```mermaid
-sequenceDiagram
-    participant A as Sender
-    participant B as Receiver
-
-    Note over A,B: Plain text message
-    A->>B: "hey"  (raw text frame)
-
-    Note over A,B: File transfer — pull-based
-    A->>B: {"type":"file","id":1,"name":"photo.jpg","size":204800}
-    Note right of B: Bubble shows a Download button
-    B->>A: {"type":"file_request","id":1}
-    Note left of A: Reads the file from disk on demand
-    A->>B: {"type":"file_data","id":1,"name":"photo.jpg","size":204800}
-    A->>B: <binary frame: raw file bytes>
-    Note right of B: Save dialog opens automatically
-```
-
-| Frame | Direction | Purpose |
+| What | Direction | Purpose |
 |---|---|---|
-| plain text | either | chat message |
-| `{"type":"file","id","name","size"}` | offering side → other side | announce a file, no bytes sent yet |
-| `{"type":"file_request","id"}` | receiving side → offering side | ask for the bytes |
-| `{"type":"file_data","id","name","size"}` + binary frame | offering side → receiving side | the actual file bytes |
+| plain text frame | either | chat message |
+| `{"type":"offer","id","name","dir","files":[[path,size]]}` | offering side → other | announce a file or folder |
+| `GET /dl/{id}/{index}` with `Range` | PC → phone | PC downloads a file |
+| `{"type":"get","id","index","offset"}` | phone → PC | phone asks for a file |
+| `POST /ul/{id}/{index}` | PC → phone | PC sends what was asked for |
 
 ### Discovery (separate from the chat socket)
 
@@ -94,14 +72,12 @@ sequenceDiagram
     participant PC
     participant Phone
 
-    PC->>Phone: UDP broadcast "LAN_CHAT_DISCOVER" (255.255.255.255:8788)
+    PC->>Phone: UDP "LAN_CHAT_DISCOVER" (subnet broadcasts and gateway, :8788)
     Phone-->>PC: UDP "LAN_CHAT_HERE" (from the phone's real IP)
     Note over PC: Fills in the host field and connects
 ```
 
-If nothing answers within 3 seconds (no phone on the subnet, or a firewall
-is blocking UDP broadcasts), the PC shows "No phone found on this network" —
-type the IP into Settings (⚙) instead.
+If nothing answers, the PC tries the last address and keeps searching.
 
 ## Setup
 
@@ -133,22 +109,27 @@ flutter run -d windows   # or: flutter build windows --release
 ```
 
 ### 4. Connect
-On the same Wi-Fi/LAN, tap **Find phone** (the search icon) — it broadcasts
-for the phone and connects automatically. Over USB tethering, or if
-discovery doesn't find it, use Settings (⚙) to type the phone's IP directly
-(`lan_chat_pc/lib/main.dart`'s `defaultHost` constant is just a starting
-value for that field). Status turns green and shows the host once connected;
-a dropped link auto-retries on its own.
+Just open both apps. The PC finds the phone and the status dot turns green.
+The first time you send a folder from the phone, Android asks you to allow
+"All files access".
 
 ## Building release binaries
 
+Always build with `--no-tree-shake-icons`. Flutter's default icon tree-shaking
+subsets the icon font down to only the glyphs it detects as statically used —
+and its "up to date" cache has been observed to skip regenerating that subset
+even after a new icon is added in source, silently shipping a build with a
+missing glyph (renders as nothing). Neither app is size-sensitive enough for
+the savings to matter, so this is disabled outright rather than chased per
+icon.
+
 ```sh
 # Windows .exe
-cd lan_chat_pc && flutter build windows --release
+cd lan_chat_pc && flutter build windows --release --no-tree-shake-icons
 # → lan_chat_pc/build/windows/x64/runner/Release/lan_chat_pc.exe
 
 # Android .apk
-cd lan_chat_phone && flutter build apk --release
+cd lan_chat_phone && flutter build apk --release --no-tree-shake-icons
 # → lan_chat_phone/build/app/outputs/flutter-apk/app-release.apk
 ```
 
@@ -158,8 +139,8 @@ cd lan_chat_phone && flutter build apk --release
   connection on port `8787`, and answers any discovery ping on `8788`. Fine
   over a private USB-tethered link; on shared Wi-Fi, anything else on that
   network could find and connect to it too.
-- **Whole file held in memory** on both ends during a transfer — fine for
-  photos/docs, a very large file will spike memory with no progress
-  indicator.
+- **Empty sub-folders** are not copied when sending a folder.
+- **Phone-picked single files** are first copied to the app's cache by the
+  Android file picker, so very large ones take a moment and need free space.
 - Two-device design: the phone server only tracks one active socket at a
   time, so a second client connecting will replace the first.
